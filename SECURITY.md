@@ -12,7 +12,9 @@ The original codebase was a classic "student project" PHP application: each page
 - upload a `.php` file as an "image" and execute it from `uploads/`;
 - steal sessions through unescaped stored XSS, and perform actions on behalf of logged-in users because no form had CSRF protection.
 
-The remediation keeps the application as plain PHP 7.4+/8.x + MySQL (no framework, no Composer), but moves all security-sensitive code into a single bootstrap, `security.php`, and rewrites every page to use it.
+The remediation keeps the application as plain PHP 7.4+/8.x + MySQL (no framework, no Composer), but moves all security-sensitive code into a single bootstrap, `security.php`, and rewrites the pages to use it.
+
+> **Status (26 Dec 2026):** **72 of 72 PHP files are on the hardened bootstrap.** The last four legacy pages — `Recipient/view-cart.php`, `Recipient/thankyoupage.php`, `Donor/view-cart-donor-side.php` and `Donor/thankyoupage-donor-side.php` — have been rewritten with the same role gate, CSRF-protected POST handlers, prepared statements and session-scoped ownership checks. No unhardened pages remain in the tree; the remaining items in section 7 are deployment/operational follow-ups. Verification is static plus unauthenticated HTTP smoke testing because no MySQL server was available locally (section 5).
 
 ### The eight fixes that matter most
 
@@ -117,7 +119,18 @@ Severity reflects exploitability and impact on the original code.
 
 ## 4. Incidental bugs found and fixed
 
-*(filled in from the directory rewrites; see per-area notes in section 5)*
+These functional defects (outside the security list above) were found while rewriting the pages:
+
+| Area | Defect in the original code | Fix |
+|------|-----------------------------|-----|
+| Navigation | `Enter/welcome.php` sign-up links pointed at `login-admin.php` instead of registration; several links and JS redirects used lower-case, root-absolute paths (`/donor/...`, `/recipient/...`) that break on case-sensitive or sub-folder hosts. | Links now target `register-type.php`; all URLs and redirects go through `app_url()` / `redirect()`. |
+| Admin logout | Admin pages posted to `Admin/logout.php`, which did not exist. | `Admin/logout.php` added; logout everywhere is a POST form with CSRF (and `Donor/logout.php`, `Recipient/logout.php` added where missing). |
+| Reporting | Donor and recipient report pages AJAX-loaded `get_items.php`; `Donor/get_items.php` did not exist, and the JS built `<option>` HTML by concatenating item names. | Both report pages now render donors/items server-side with escaped values. `Recipient/get_items.php` remains as a hardened, recipient-only JSON endpoint; the unused client-side loader was removed. |
+| Maps | `Recipient/event-details.php` embedded a Google Maps API key directly in the iframe URL. | Key removed from source; the page reads an optional config value (`google_maps_api_key`) and otherwise shows a safe fallback. The old key must still be revoked. |
+| Warnings | `Admin/manage-donors.php` wrote to a non-existent `warnings` table while other pages used `warning`. | Unified on `warning` with the columns used by `Admin/warning.php` (`user_type`, `user_id`, `warning_message`, `issued_by`, `issued_at`). Confirm against the live schema. |
+| Monthly limits | Cart pages compared only the month number (`date('m')`) and ignored the year, so a stored count could be reused across a year boundary; one page used a wrong column alias / item availability grouping. | Rewritten checks compare `date('Y-m')` and treat a missing or old date as zero; availability requires `given = 'no'`, no `taken_by`, and no checkout date. |
+| Checkout state | Delivery-method updates trusted a posted `donor_id` and could update items outside the user's own cart; the thank-you pages ran checkout updates on any GET request and counted all-time items as the monthly total; cart/checkout handlers mixed session keys and lacked an update handler. | Cart operations use `current_user_id()` and scope every read/write to the logged-in donor/recipient, verifying that a posted delivery-method target is a donor present in the user's own cart. `view-cart*.php` handles remove, delivery-method update and "proceed" only on POST with `require_csrf()`; stale/unavailable rows are shown read-only and never deleted on GET. Checkout is completed only from a CSRF-protected POST inside a transaction that locks the user and cart rows (`FOR UPDATE`), re-checks the monthly limit using a year-aware month comparison, checks out only unavailable (`given='No'`, `taken_by IS NULL`, `checkout_date IS NULL`) rows, increments the counter by the rows actually checked out, and redirects to a read-only GET summary. Courier details are validated (recipient flow) or held server-side in the session (donor flow) before confirmation. |
+| Received status | `items.given` was never consistently set to `'Yes'` after hand-over, so item lists filtered on `given='yes'` could stay empty. | Recipient `CheckYourItems.php` and donor `checkyouritem-donor-side.php` mark `given = 'Yes'` only for the logged-in recipient's/donor's own handed-over items. |
 
 ## 5. Verification
 
@@ -125,10 +138,13 @@ Severity reflects exploitability and impact on the original code.
 - Helper-level tests for escaping, password policy, phone/email/date validation, hashing, CSRF tokens and `app_url()`.
 - HTTP smoke tests against the PHP built-in server: security headers and CSP present; session cookie `HttpOnly; SameSite=Lax`; login CSRF rejection returns the friendly error; valid CSRF reaches the handler and a missing database produces a generic message; unauthenticated Admin pages redirect to `/Enter/login-admin.php`.
 - Static verification script (`tools/verify-security.ps1`, outside the application folder) checking: all files bootstrap `security.php`, no `session_start()`/`mysqli`/`new PDO`/`move_uploaded_file` outside `security.php`, no hard-coded API keys or DB passwords, every POST form contains `csrf_field()`, no raw `<?= $… ?>` echoes, no root-absolute hard-coded links, and logout references are POST forms.
+- Latest static run after rewriting the last four legacy pages: 72 PHP files, **0 lint failures**, **0 files missing the bootstrap**, **0 legacy DB/session/upload calls outside `security.php`**, **0 hardcoded-secret matches**, **0 POST forms without CSRF**. The unescaped-output heuristic flagged 186 lines (down from 214): the 21 lines inside the four rewritten pages were reviewed (integer casts, `e()`, and literal attribute flags) along with the earlier sample, and no true positive was found. The URL/redirect check flagged only the two safe `js(app_url(...))` declarations; the `innerHTML`/inline-handler check flagged only literal `confirm()` handlers and one safe `preview.innerHTML = ''`. All 35 files that contain SQL mutations were reviewed: writes are POST-only with CSRF and ownership scoping, and the four rewritten checkout/cart pages keep all state changes inside POST branches (GET only reads and displays).
+- HTTP smoke tests against the PHP built-in server with unauthenticated requests: all four rewritten checkout pages (and both courier pages) return `302` to the matching login page (`/Enter/login-recipient.php` or `/Enter/login-donor.php`) with the security headers and `HttpOnly; SameSite=Lax` cookie intact. Authenticated checkout flows were not exercised end-to-end because no MySQL server was available (see Limitations).
+- HTTP smoke tests with unauthenticated requests: protected `Enter`/`Donor`/`Recipient`/`Admin` pages redirect to the matching login page; `/Recipient/get_items.php` returns HTTP 401 JSON; logout POSTs without CSRF return 403; login/registration/forgot-password without CSRF show the friendly error; pages that reach the database without a server show the generic database message (no credentials or SQL leaked).
 
 ### Limitations
 
-- No MySQL server or schema dump was available in the working environment, so database-backed flows were verified by code review and static checks rather than end-to-end runs. Column names were preserved from the original queries; the table-name `warning`/`warnings` inconsistency should be confirmed against the real schema.
+- No MySQL server or schema dump was available in the working environment, so database-backed flows were verified by code review and static checks rather than end-to-end runs. Column names were preserved from the original queries; confirm the `warning` table columns against the real schema.
 - Legacy plain-text passwords and security answers remain in the database until each account logs in / resets; the code upgrades them transparently. A one-off admin script to force rehash without waiting for logins can be added if required.
 
 ## 6. Remaining recommendations
@@ -139,3 +155,20 @@ Severity reflects exploitability and impact on the original code.
 - Tighten CSP by moving inline `<script>`/`style` blocks to files and dropping `'unsafe-inline'`; add SRI hashes once CDN asset versions are pinned.
 - Add automated integration tests with a seeded test database and dependency/security scanning to CI.
 - Consider CAPTCHA / edge rate limiting for login and registration; add MFA for admin accounts.
+
+## 7. Remaining work and follow-ups
+
+No PHP pages remain on the legacy pattern: every entry point bootstraps `security.php`, enforces its role, uses prepared statements and escapes output. The four checkout pages rewritten last (`Recipient/view-cart.php`, `Recipient/thankyoupage.php`, `Donor/view-cart-donor-side.php`, `Donor/thankyoupage-donor-side.php`) now match the rest of the codebase:
+
+- cart remove / delivery-method / proceed and checkout completion are POST-only with `require_csrf()`;
+- delivery-method updates are whitelisted to `pickup`/`courier` and scoped to the logged-in user's own cart rows, verifying the posted `donor_id` is a donor present in that cart;
+- thank-you pages are read-only on GET; checkout runs inside a `FOR UPDATE` transaction and only touches available rows in the user's own cart;
+- all output uses `e()` / `js()` and all images and form targets use `image_url()` / `app_url()`.
+
+Remaining follow-ups are operational rather than unhardened code:
+
+- Revoke/rotate the old Google Maps key and the old database credentials, as noted in sections 2 and 6.
+- Confirm the `warning` table columns against the live schema and run an end-to-end checkout test against a seeded MySQL database (the code was checked statically and by unauthenticated smoke tests only).
+- Decide whether to keep `Recipient/get_items.php` (recipient-only JSON endpoint) or remove it with the old AJAX loaders.
+- Keep `tools/verify-security.ps1` in CI so future edits cannot silently reintroduce legacy calls, unescaped output or CSRF-less forms.
+- Move inline scripts/styles to files to allow dropping `'unsafe-inline'` from the CSP, and replace security questions with email-based reset tokens when an email service is available.
