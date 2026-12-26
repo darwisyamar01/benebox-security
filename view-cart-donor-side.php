@@ -1,192 +1,198 @@
 <?php
-session_start();
+require_once __DIR__ . '/../security.php';
+require_role('donor');
 
-// Check if the donor is logged in
-if (!isset($_SESSION['donor_id'])) {
-    echo 'You are not allowed to view the cart here.';
-    header("Location: /Enter/welcome.php");
-    exit;
-}
-
-$donor_id = $_SESSION['donor_id']; // Fetch the donor_id from the session
-
-// Database connection
-$servername = "localhost";
-$username = "root";
-$password = "";
-$dbname = "benebox";
-
-$conn = new mysqli($servername, $username, $password, $dbname);
-
-// Check connection
-if ($conn->connect_error) {
-    die("Connection failed: " . $conn->connect_error);
-}
-
-// Fetch the donor's items_taken_this_month
-$donor_query = "SELECT items_taken_this_month FROM donor WHERE donor_id = ?";
-$stmt = $conn->prepare($donor_query);
-$stmt->bind_param("i", $donor_id);
-$stmt->execute();
-$stmt->bind_result($items_taken_this_month);
-$stmt->fetch();
-$stmt->close();
-
-// Fetch the number of items in the donor's cart
-$cart_count_query = "SELECT COUNT(*) AS cart_count FROM cart_donors WHERE donor_id = ?";
-$stmt = $conn->prepare($cart_count_query);
-$stmt->bind_param("i", $donor_id);
-$stmt->execute();
-$stmt->bind_result($cart_count);
-$stmt->fetch();
-$stmt->close();
-
-// Define the monthly limit
+$donor_id = current_user_id();
 $monthly_limit = 5;
-$total_items = $items_taken_this_month + $cart_count; // Total items (taken + in cart)
-$remaining_limit = $monthly_limit - $total_items;
 
-// Handle form submission for delivery method selection
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    // Handle removal of an item from the cart
-    if (isset($_POST['remove_item']) && isset($_POST['id'])) {
-        $id = $_POST['id'];
+$error_message = '';
+$donors = [];
+$unavailable_items = [];
+$items_taken_this_month = 0;
+$cart_count = 0;
+$total_items = 0;
+$remaining_limit = 0;
+$is_cart_empty = true;
 
-        // Delete the item from the cart
-        $delete_query = "DELETE FROM cart_donors WHERE id = ? AND donor_id = ?";
-        $stmt = $conn->prepare($delete_query);
-        $stmt->bind_param("ii", $id, $donor_id);
-        $stmt->execute();
-        $stmt->close();
-
-        // Redirect to refresh the page and reflect the changes
-        header("Location: view-cart.php");
-        exit;
+// The stored counter only belongs to the current period when last_taken_date is
+// in the same calendar month AND year as today; otherwise it is treated as zero.
+$currentMonthCount = static function ($count, $lastTaken): int {
+    if ($lastTaken === null || $lastTaken === '') {
+        return 0;
     }
-
-    // Handle delivery method update
-    if (isset($_POST['delivery_method']) && isset($_POST['donor_id']) && isset($_POST['donor_name'])) {
-        // Update the delivery method for the selected donor
-        $selected_donor_id = $_POST['donor_id'];
-        $donor_name = $_POST['donor_name'];
-        $delivery_method = $_POST['delivery_method'];
-
-        $update_query = "UPDATE items 
-                         SET delivery_method = ? 
-                         WHERE donor_id = ?";
-        $stmt = $conn->prepare($update_query);
-        $stmt->bind_param("si", $delivery_method, $selected_donor_id);
-        $stmt->execute();
-        $stmt->close();
-
-        // Store the selected delivery method and donor name in a session variable
-        $_SESSION['delivery_method_alert'] = [
-            'donor_name' => $donor_name,
-            'delivery_method' => $delivery_method
-        ];
-
-        // Redirect to refresh the page and reflect the changes
-        header("Location: view-cart-donor-side.php");
-        exit;
+    $ts = strtotime((string) $lastTaken);
+    if ($ts === false || date('Y-m', $ts) !== date('Y-m')) {
+        return 0;
     }
+    return (int) $count;
+};
 
-    // Handle "Proceed" button click
-    if (isset($_POST['proceed'])) {
-        // Check if the donor has exceeded the monthly limit
-        if ($total_items > $monthly_limit) {
-            $error_message = "You have exceeded your monthly limit of 5 items. Please remove some items from your cart.";
-        } else {
-            // Check if all donors have a delivery method explicitly selected
-            $check_query = "SELECT COUNT(DISTINCT items.donor_id) AS total_donors, 
-                                   SUM(CASE WHEN items.delivery_method IS NULL OR items.delivery_method = '' THEN 1 ELSE 0 END) AS missing_methods
-                            FROM cart_donors
-                            JOIN items ON cart_donors.item_id = items.item_id
-                            WHERE cart_donors.donor_id = ?";
-            $stmt = $conn->prepare($check_query);
-            $stmt->bind_param("i", $donor_id);
-            $stmt->execute();
-            $result = $stmt->get_result();
-            $row = $result->fetch_assoc();
-            $stmt->close();
+// A cart item is still available only when it has not been given away, has not
+// been taken by anyone and has no checkout date.
+$isAvailable = static function (array $row): bool {
+    return strcasecmp((string) ($row['given'] ?? ''), 'No') === 0
+        && ($row['taken_by'] ?? null) === null
+        && ($row['checkout_date'] ?? null) === null;
+};
 
-            $total_donors = $row['total_donors'];
-            $missing_methods = $row['missing_methods'];
+$allowedMethods = ['pickup', 'courier'];
 
-            // Redirect based on delivery methods
-            if ($missing_methods == 0) {
-                // Check if any donor has chosen courier
-                $courier_query = "SELECT COUNT(*) AS courier_count 
-                                  FROM cart_donors
-                                  JOIN items ON cart_donors.item_id = items.item_id
-                                  WHERE cart_donors.donor_id = ? AND items.delivery_method = 'courier'";
-                $stmt = $conn->prepare($courier_query);
-                $stmt->bind_param("i", $donor_id);
-                $stmt->execute();
-                $result = $stmt->get_result();
-                $row = $result->fetch_assoc();
-                $stmt->close();
+try {
+    $pdo = db();
 
-                if ($row['courier_count'] > 0) {
-                    // Redirect to courierdummy-donor-side.php if any donor chose courier
-                    header("Location: courierdummy-donor-side.php");
-                    exit;
-                } else {
-                    // Redirect to thankyoupage-donor-side.php if all donors chose pickup
-                    header("Location: thankyoupage-donor-side.php");
-                    exit;
-                }
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+        require_csrf();
+
+        if (isset($_POST['remove_item'])) {
+            $cartRowId = post_int('id');
+            if ($cartRowId <= 0) {
+                $error_message = 'Invalid cart item.';
             } else {
-                // Display an error message if any donor is missing a delivery method
-                $error_message = "Please select a delivery method for all donors before proceeding.";
+                // Only rows belonging to the logged-in donor can be removed.
+                $stmt = $pdo->prepare('DELETE FROM cart_donors WHERE id = ? AND donor_id = ?');
+                $stmt->execute([$cartRowId, $donor_id]);
+                redirect('/Donor/view-cart-donor-side.php');
+            }
+        } elseif (isset($_POST['proceed'])) {
+            // Handled below once the current cart state has been loaded.
+        } elseif (isset($_POST['donor_id']) || isset($_POST['delivery_method'])) {
+            // Delivery method may only be changed for items owned by a donor
+            // that is actually present in the logged-in donor's cart.
+            $targetDonorId = post_int('donor_id');
+            $deliveryMethod = post_str('delivery_method');
+            if ($targetDonorId <= 0) {
+                $error_message = 'Invalid donor selection.';
+            } elseif (!in_array($deliveryMethod, $allowedMethods, true)) {
+                $error_message = 'Please select a valid delivery method.';
+            } else {
+                $stmt = $pdo->prepare(
+                    "SELECT 1
+                     FROM cart_donors c
+                     JOIN items i ON c.item_id = i.item_id
+                     WHERE c.donor_id = ? AND i.donor_id = ?
+                       AND i.given IN ('No', 'no') AND i.taken_by IS NULL AND i.checkout_date IS NULL
+                     LIMIT 1"
+                );
+                $stmt->execute([$donor_id, $targetDonorId]);
+
+                if ($stmt->fetchColumn() === false) {
+                    $error_message = 'That donor is not part of your cart.';
+                } else {
+                    $stmt = $pdo->prepare(
+                        "UPDATE items i
+                         JOIN cart_donors c ON c.item_id = i.item_id
+                         SET i.delivery_method = ?
+                         WHERE c.donor_id = ? AND i.donor_id = ?
+                           AND i.given IN ('No', 'no') AND i.taken_by IS NULL AND i.checkout_date IS NULL"
+                    );
+                    $stmt->execute([$deliveryMethod, $donor_id, $targetDonorId]);
+                    redirect('/Donor/view-cart-donor-side.php');
+                }
+            }
+        } else {
+            redirect('/Donor/view-cart-donor-side.php');
+        }
+    }
+
+    // Logged-in donor's current-month usage.
+    $stmt = $pdo->prepare('SELECT items_taken_this_month, last_taken_date FROM donor WHERE donor_id = ?');
+    $stmt->execute([$donor_id]);
+    $donorRow = $stmt->fetch();
+    if (!$donorRow) {
+        abort(404, 'Donor not found.');
+    }
+    $items_taken_this_month = $currentMonthCount(
+        $donorRow['items_taken_this_month'] ?? 0,
+        $donorRow['last_taken_date'] ?? null
+    );
+
+    // Cart rows always belong to the logged-in donor. The donor joined through
+    // the item is the owner of the donated item, used for grouping in the UI.
+    $stmt = $pdo->prepare(
+        "SELECT c.id, i.item_id, i.item_name, i.item_description, i.item_category, i.image,
+                i.delivery_method, i.checkout_date, i.given, i.taken_by, i.status,
+                d.name AS donor_name, d.donor_id AS item_donor_id
+         FROM cart_donors c
+         JOIN items i ON c.item_id = i.item_id
+         JOIN donor d ON i.donor_id = d.donor_id
+         WHERE c.donor_id = ?
+         ORDER BY d.donor_id, c.id"
+    );
+    $stmt->execute([$donor_id]);
+    $rows = $stmt->fetchAll();
+
+    foreach ($rows as $row) {
+        if (!$isAvailable($row)) {
+            $unavailable_items[] = (string) ($row['item_name'] ?? '');
+            continue;
+        }
+
+        $ownerId = (int) $row['item_donor_id'];
+        if (!isset($donors[$ownerId])) {
+            $donors[$ownerId] = [
+                'donor_name' => (string) ($row['donor_name'] ?? ''),
+                'items' => [],
+                'delivery_method' => '',
+                'has_available_items' => true,
+                'missing_method' => false,
+            ];
+        }
+
+        $method = (string) ($row['delivery_method'] ?? '');
+        if (!in_array($method, $allowedMethods, true)) {
+            $donors[$ownerId]['missing_method'] = true;
+        }
+        $donors[$ownerId]['items'][] = $row;
+    }
+
+    foreach ($donors as &$group) {
+        $firstMethod = (string) ($group['items'][0]['delivery_method'] ?? '');
+        $group['delivery_method'] = in_array($firstMethod, $allowedMethods, true) ? $firstMethod : '';
+    }
+    unset($group);
+
+    $cart_count = 0;
+    foreach ($donors as $group) {
+        $cart_count += count($group['items']);
+    }
+
+    $total_items = $items_taken_this_month + $cart_count;
+    $remaining_limit = max(0, $monthly_limit - $total_items);
+
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['proceed'])) {
+        if ($cart_count === 0) {
+            $error_message = 'Your cart is empty. Add some items before proceeding.';
+        } elseif ($total_items > $monthly_limit) {
+            $error_message = 'You have exceeded your monthly limit of 5 items. Please remove some items from your cart.';
+        } else {
+            $missingMethods = false;
+            $hasCourier = false;
+
+            foreach ($donors as $group) {
+                if ($group['missing_method']) {
+                    $missingMethods = true;
+                }
+                foreach ($group['items'] as $item) {
+                    if (($item['delivery_method'] ?? '') === 'courier') {
+                        $hasCourier = true;
+                    }
+                }
+            }
+
+            if ($missingMethods) {
+                $error_message = 'Please select a delivery method for all donors before proceeding.';
+            } elseif ($hasCourier) {
+                redirect('/Donor/courierdummy-donor-side.php');
+            } else {
+                redirect('/Donor/thankyoupage-donor-side.php');
             }
         }
     }
+} catch (PDOException $e) {
+    security_log('donor_view_cart_error', ['donor_id' => $donor_id, 'message' => $e->getMessage()]);
+    $error_message = 'We could not load your cart right now. Please try again later.';
 }
 
-// Fetch items from the cart_donors table grouped by donor
-$sql = "SELECT cart_donors.id, items.item_id, items.item_name, items.item_description, items.item_category, items.image, 
-               items.delivery_method, items.checkout_date, donor.name AS donor_name, donor.donor_id
-        FROM cart_donors
-        JOIN items ON cart_donors.item_id = items.item_id
-        JOIN donor ON items.donor_id = donor.donor_id
-        WHERE cart_donors.donor_id = ?
-        ORDER BY donor.donor_id";
-$stmt = $conn->prepare($sql);
-$stmt->bind_param("i", $donor_id);
-$stmt->execute();
-$result = $stmt->get_result();
-
-// Group items by donor and check availability
-$donors = [];
-$unavailable_items = []; // To store unavailable items
-while ($row = $result->fetch_assoc()) {
-    $donor_id = $row['donor_id'];
-    if (!isset($donors[$donor_id])) {
-        $donors[$donor_id] = [
-            'donor_name' => $row['donor_name'],
-            'items' => [],
-            'delivery_method' => $row['delivery_method'],
-            'has_available_items' => false // Track if the donor has any available items
-        ];
-    }
-
-    // Check if the item is still available
-    if ($row['checkout_date'] === null) {
-        $donors[$donor_id]['items'][] = $row;
-        $donors[$donor_id]['has_available_items'] = true; // Mark donor as having available items
-    } else {
-        // Item is no longer available, remove it from the cart
-        $unavailable_items[] = $row['item_name'];
-        $delete_query = "DELETE FROM cart_donors WHERE item_id = ? AND donor_id = ?";
-        $delete_stmt = $conn->prepare($delete_query);
-        $delete_stmt->bind_param("ii", $row['item_id'], $donor_id);
-        $delete_stmt->execute();
-        $delete_stmt->close();
-    }
-}
-$stmt->close();
-
-// Check if the cart is empty
 $is_cart_empty = empty($donors);
 ?>
 
@@ -261,62 +267,57 @@ $is_cart_empty = empty($donors);
     <div class="bg-white shadow-md">
         <div class="max-w-7xl mx-auto px-4 py-6 flex justify-between items-center">
             <h1 class="text-2xl font-bold text-blue-500">Your Cart</h1>
-            <a href="homepage-donor.php" class="bg-blue-500 text-white px-4 py-2 rounded-md hover:bg-blue-600">Back to Homepage</a>
+            <a href="<?= e(app_url('/Donor/homepage-donor.php')) ?>" class="bg-blue-500 text-white px-4 py-2 rounded-md hover:bg-blue-600">Back to Homepage</a>
         </div>
     </div>
 
     <!-- Main Content -->
     <div class="max-w-7xl mx-auto py-8">
         <!-- Display error message if any -->
-        <?php if (isset($error_message)): ?>
+        <?php if ($error_message !== ''): ?>
             <div class="bg-red-500 text-white p-4 mb-4 rounded-md">
-                <?php echo $error_message; ?>
+                <?= e($error_message) ?>
             </div>
         <?php endif; ?>
 
         <!-- Display remaining limit -->
         <div class="bg-blue-100 p-4 mb-4 rounded-md">
-            <?php
-            // Get the current month's name
-            $month_name = date('F'); // Full month name (e.g., "January")
-            
-            if ($items_taken_this_month >= $monthly_limit) {
-                // If the limit is reached, show a warning message
-                echo "<p class='text-blue-800'>You have taken $items_taken_this_month items this month. You cannot add more items this month ($month_name).</p>";
-            } else {
-                // If the limit is not reached, show the remaining limit
-                echo "<p class='text-blue-800'>You have taken $items_taken_this_month items this month. You have $cart_count items in your cart. You can take up to $remaining_limit more items.</p>";
-            }
-            ?>
+            <?php $month_name = date('F'); ?>
+            <?php if ($items_taken_this_month >= $monthly_limit): ?>
+                <p class='text-blue-800'>You have taken <?= (int) $items_taken_this_month ?> items this month. You cannot add more items this month (<?= e($month_name) ?>).</p>
+            <?php else: ?>
+                <p class='text-blue-800'>You have taken <?= (int) $items_taken_this_month ?> items this month. You have <?= (int) $cart_count ?> items in your cart. You can take up to <?= (int) $remaining_limit ?> more items.</p>
+            <?php endif; ?>
         </div>
 
         <?php if ($is_cart_empty): ?>
             <!-- Display message if cart is empty -->
             <div class="text-center">
                 <p class="text-xl text-gray-600 mb-4">No items in the cart, start browsing now.</p>
-                <a href="homepage-donor.php" class="bg-blue-500 text-white px-6 py-3 rounded-md hover:bg-blue-600">Browse Items</a>
+                <a href="<?= e(app_url('/Donor/homepage-donor.php')) ?>" class="bg-blue-500 text-white px-6 py-3 rounded-md hover:bg-blue-600">Browse Items</a>
             </div>
         <?php else: ?>
             <!-- Display cart items if cart is not empty -->
-            <?php foreach ($donors as $donor_id => $donor): ?>
+            <?php foreach ($donors as $ownerDonorId => $donor): ?>
                 <div class="bg-white shadow-md rounded-lg p-6 mb-8">
-                    <h2 class="text-xl font-bold text-green-500 mb-4">Donor: <?php echo htmlspecialchars($donor['donor_name']); ?></h2>
+                    <h2 class="text-xl font-bold text-green-500 mb-4">Donor: <?= e($donor['donor_name']) ?></h2>
                     <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                         <?php foreach ($donor['items'] as $item): ?>
                             <div class="item-card bg-gray-50 p-4 rounded-lg shadow-sm">
-                                <h3 class="text-lg font-semibold text-blue-500"><?php echo htmlspecialchars($item['item_name']); ?></h3>
-                                <p class="text-sm text-gray-600"><strong>Description:</strong> <?php echo htmlspecialchars($item['item_description']); ?></p>
-                                <p class="text-sm text-gray-600"><strong>Category:</strong> <?php echo htmlspecialchars($item['item_category']); ?></p>
+                                <h3 class="text-lg font-semibold text-blue-500"><?= e($item['item_name']) ?></h3>
+                                <p class="text-sm text-gray-600"><strong>Description:</strong> <?= e($item['item_description'] ?? '') ?></p>
+                                <p class="text-sm text-gray-600"><strong>Category:</strong> <?= e($item['item_category'] ?? '') ?></p>
                                 <?php if (!empty($item['image'])): ?>
-                                    <img src="/donor/<?php echo htmlspecialchars($item['image']); ?>" alt="Item Image" class="w-full h-40 object-cover mt-2 rounded-md">
+                                    <img src="<?= e(image_url('Donor/uploads', $item['image'])) ?>" alt="Item Image" class="w-full h-40 object-cover mt-2 rounded-md">
                                 <?php else: ?>
                                     <div class="w-full h-40 bg-gray-200 flex items-center justify-center text-gray-500 rounded-md">
                                         No Image Available
                                     </div>
                                 <?php endif; ?>
                                 <!-- Remove Item Button -->
-                                <form action="" method="post" class="mt-4">
-                                    <input type="hidden" name="id" value="<?php echo $item['id']; ?>">
+                                <form action="<?= e(app_url('/Donor/view-cart-donor-side.php')) ?>" method="post" class="mt-4">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="id" value="<?= (int) $item['id'] ?>">
                                     <button type="submit" name="remove_item" class="bg-red-500 text-white px-4 py-2 rounded-md hover:bg-red-600">
                                         Remove Item
                                     </button>
@@ -327,19 +328,17 @@ $is_cart_empty = empty($donors);
 
                     <!-- Delivery Method Selection (Only show if donor has available items) -->
                     <?php if ($donor['has_available_items']): ?>
-                        <form action="" method="post" class="mt-4" onsubmit="return confirmDeliveryMethod('<?php echo htmlspecialchars($donor['donor_name']); ?>', this.delivery_method.value);">
-                            <input type="hidden" name="donor_id" value="<?php echo $donor_id; ?>">
-                            <input type="hidden" name="donor_name" value="<?php echo htmlspecialchars($donor['donor_name']); ?>">
+                        <form action="<?= e(app_url('/Donor/view-cart-donor-side.php')) ?>" method="post" class="mt-4 js-delivery-form" data-donor-name="<?= e($donor['donor_name']) ?>">
+                            <?= csrf_field() ?>
+                            <input type="hidden" name="donor_id" value="<?= (int) $ownerDonorId ?>">
                             <div class="flex items-center space-x-4">
                                 <label class="custom-radio">
-                                    <input type="radio" name="delivery_method" value="pickup" class="form-radio" 
-                                           <?php echo ($donor['delivery_method'] === 'pickup') ? 'checked' : ''; ?> required>
+                                    <input type="radio" name="delivery_method" value="pickup" class="form-radio" <?= $donor['delivery_method'] === 'pickup' ? 'checked' : '' ?> required>
                                     <span class="radio-dot"></span>
                                     <span class="ml-2">Pickup</span>
                                 </label>
                                 <label class="custom-radio">
-                                    <input type="radio" name="delivery_method" value="courier" class="form-radio" 
-                                           <?php echo ($donor['delivery_method'] === 'courier') ? 'checked' : ''; ?> required>
+                                    <input type="radio" name="delivery_method" value="courier" class="form-radio" <?= $donor['delivery_method'] === 'courier' ? 'checked' : '' ?> required>
                                     <span class="radio-dot"></span>
                                     <span class="ml-2">Courier</span>
                                 </label>
@@ -365,8 +364,9 @@ $is_cart_empty = empty($donors);
 
             <!-- Proceed Button -->
             <div class="text-center mt-8">
-                <form action="" method="post">
-                    <button type="submit" name="proceed" class="bg-green-500 text-white px-6 py-3 rounded-md hover:bg-green-600 <?php echo $is_cart_empty ? 'opacity-50 cursor-not-allowed' : ''; ?>" <?php echo $is_cart_empty ? 'disabled' : ''; ?>>
+                <form action="<?= e(app_url('/Donor/view-cart-donor-side.php')) ?>" method="post">
+                    <?= csrf_field() ?>
+                    <button type="submit" name="proceed" class="bg-green-500 text-white px-6 py-3 rounded-md hover:bg-green-600 <?= $is_cart_empty ? 'opacity-50 cursor-not-allowed' : '' ?>" <?= $is_cart_empty ? 'disabled' : '' ?>>
                         Proceed
                     </button>
                 </form>
@@ -377,22 +377,27 @@ $is_cart_empty = empty($donors);
     <!-- JavaScript to show alert for unavailable items -->
     <?php if (!empty($unavailable_items)): ?>
         <script>
-            window.onload = function() {
-                alert("The following items have been checked out by another user and have been removed from your cart:\n\n<?php echo implode('\n', $unavailable_items); ?>");
-            };
+            document.addEventListener('DOMContentLoaded', function () {
+                const unavailableItems = <?= js($unavailable_items) ?>;
+                if (unavailableItems.length > 0) {
+                    alert("The following items have been checked out by another user and are no longer available:\n\n" + unavailableItems.join("\n"));
+                }
+            });
         </script>
     <?php endif; ?>
 
     <!-- JavaScript to show confirmation box for selected delivery method -->
     <script>
-        function confirmDeliveryMethod(donorName, deliveryMethod) {
-            return confirm(`You have selected ${deliveryMethod} as the delivery method for ${donorName}. Is this correct?`);
-        }
+        document.querySelectorAll('.js-delivery-form').forEach(function (form) {
+            form.addEventListener('submit', function (event) {
+                const donorName = form.getAttribute('data-donor-name') || 'this donor';
+                const checked = form.querySelector('input[name="delivery_method"]:checked');
+                const deliveryMethod = checked ? checked.value : '';
+                if (!window.confirm('You have selected ' + deliveryMethod + ' as the delivery method for ' + donorName + '. Is this correct?')) {
+                    event.preventDefault();
+                }
+            });
+        });
     </script>
 </body>
 </html>
-
-<?php
-// Close the database connection
-$conn->close();
-?>
